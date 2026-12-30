@@ -334,21 +334,38 @@ def request_sense(dev):
 class MotionBusyTimeout(IOError):
     pass
 
+MOTION_USB_RETRIES = 3   # transport errors (USB timeout, desynchronised reply) before giving up
+
 def motion_retry(dev, subop, timeout=60.0, poll=0.01, **kw):
     """motion() that retries while the firmware refuses with SENSE_BUSY (the
     previous move, Z move or a full locus queue). Raises CommandRejected for
-    any other failure, MotionBusyTimeout if still busy after `timeout` s."""
+    any other failure, MotionBusyTimeout if still busy after `timeout` s.
+
+    A USB transport error (the reply never arrives, e.g. a libusb timeout seen
+    at 34 % of a long job while the machine was still alive) resets the
+    transport and sends the same command again, up to MOTION_USB_RETRIES times.
+    G0, M3 and M5 are idempotent; a repeated G1 adds at worst a zero-length segment."""
     deadline = time.time() + timeout
+    usb_tries = 0
     while True:
-        st = motion(dev, subop, **kw)
-        if st == 0:
-            return
-        sense = request_sense(dev)
-        if sense != SENSE_BUSY:
-            raise CommandRejected("MOTION 0x%02x failed (CSW %d, sense %s)" % (subop, st, sense))
-        if time.time() >= deadline:
-            raise MotionBusyTimeout("MOTION 0x%02x: machine still busy after %.0f s" % (subop, timeout))
-        time.sleep(poll)
+        try:
+            st = motion(dev, subop, **kw)
+            if st == 0:
+                return
+            sense = request_sense(dev)
+            if sense != SENSE_BUSY:
+                raise CommandRejected("MOTION 0x%02x failed (CSW %d, sense %s)" % (subop, st, sense))
+            if time.time() >= deadline:
+                raise MotionBusyTimeout("MOTION 0x%02x: machine still busy after %.0f s" % (subop, timeout))
+            time.sleep(poll)
+        except (CommandRejected, MotionBusyTimeout):
+            raise
+        except (IOError, OSError):
+            if usb_tries >= MOTION_USB_RETRIES:
+                raise
+            usb_tries += 1
+            reset_recovery(dev)
+            time.sleep(0.3 * usb_tries)
 SCAN_START, SCAN_FREE, SCAN_STOP = (0x50, 0x51, 0x52)
 
 # --- motion state, read via 0xC0 from the tool-Z + head/mat mechanism block ---
@@ -1341,6 +1358,28 @@ MAX_HEAP_SPAN = 0x4000000  # 64 MB: any [base,limit) bigger than this is garbage
 
 def _is_ram_ptr(x):
     return x is not None and RAM_LO <= (x & 0xffffffff) < RAM_HI
+
+# CM600 range patch (patches/cm600_v1819w.sncpatch.json, tools/make_cm600_patch.py): the vendor
+# read handler (0xC0/0xC1) also accepts 0x40000000..0x50000000, where a CM600 keeps its scan heap
+# (image seen at 0x4359ad14). The patched range check has "lui t0, 0x4000" at this flash address;
+# the CM110 patch has "lui t0, 0x8c00" there. Flash is always readable, so the check is safe.
+HIGH_LO, HIGH_HI = 0x40000000, 0x50000000
+CM600_RANGE_ADDR, CM600_RANGE_WORD = 0x843e239c, bytes.fromhex("3c084000")
+
+def firmware_reads_high(dev):
+    """True when the installed firmware has the CM600 range patch."""
+    return _read_chunk(dev, 0x434d3630, OP_FLASH, CM600_RANGE_ADDR, 4) == CM600_RANGE_WORD
+
+def readable_ptr(ptr, length, high=False):
+    """True when [ptr, ptr+length) is in a window the firmware's read command accepts: the RAM
+    window, or also 0x40000000..0x50000000 when `high` (firmware_reads_high)."""
+    if ptr is None or length is None or length <= 0:
+        return False
+    ptr &= 0xffffffff
+    end = ptr + length
+    if RAM_LO <= ptr and end <= RAM_HI:
+        return True
+    return bool(high) and HIGH_LO <= ptr and end <= HIGH_HI
 
 class _UsbReader(object):
     """Single-connection small-read helper (keeps CBW tag incrementing)."""
